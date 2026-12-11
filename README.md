@@ -4,6 +4,10 @@ Botifler is an automated bot for completing daily tasks on CodeLearn. It is robu
 
 ## Features
 *   **Automated Games**: Completes "Austins Powers" and "Typing Race".
+*   **AI Exercise Solver (`solve_daily.py` + `agy` CLI)**: Automatically solves pending CodeLearn exercises (code editors, multiple-choice `test_card`, and text/numeric `input_card`) until the daily `no-more` limit or configured cap.
+*   **Knowledge Base & Theory Extraction**: Reads embedded chapter theory sheets (`#card_help_*`) and applies CodeLearn-specific rules from `knowledge/rules.md` and `knowledge/courses.json`.
+*   **Anti-Paste & Anti-Copy Handling**: Filters hidden decoy `<span>` elements from statements and simulates human character-by-character typing in CodeMirror and input fields.
+*   **Failure Documentation**: Retries failed exercises with test/compiler feedback and logs unresolvable ones with probable cause in `logs/failed_exercises.md` and `state/failed_exercises.json` so they are skipped on future runs.
 *   **Smart Environment Detection**: Adapts to running natively or inside Docker.
 *   **Cross-Platform GUI**: Can show the browser window even from inside Docker (Linux).
 *   **Scheduled**: Systemd timers for set-and-forget daily execution.
@@ -50,11 +54,20 @@ python main.py
 ## Usage
 
 ### The Easy Way (Recommended)
-Use the provided script. It handles permissions, detects your screen server (Wayland/X11), and builds the container.
+Use the provided script. It handles permissions, detects your screen server (Wayland/X11), builds the container, runs the daily games (`main.py`), and then launches the AI exercise solver (`solve_daily.py --skip-daily-games`).
 
 ```bash
 ./run.sh
 ```
+
+### AI Exercise Solver Only
+To run only the AI exercise solver (skipping Austins Powers and Typing Race):
+
+```bash
+python3 solve_daily.py --skip-daily-games --max-exercises 10
+```
+
+You can override the default `agy` model (`gemini-4-hydrogen-low`) with `--model <model_name>` or the `AGY_MODEL` environment variable, and customize prioritized courses in `knowledge/courses.json`.
 
 ### Manual Docker Command
 If you prefer running docker directly (headless mode recommended for this):
