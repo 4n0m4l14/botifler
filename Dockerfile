@@ -1,8 +1,8 @@
-FROM python:3.9-slim
+FROM python:3.12-slim
 
 # Install Firefox and GUI dependencies
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y \
     firefox-esr \
     wget \
     libgtk-3-0 \
@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y \
 
 # Install Geckodriver (Multi-arch support)
 RUN ARCH=$(dpkg --print-architecture) && \
-    GECKO_VER=v0.36.0 && \
+    GECKO_VER=v0.37.1 && \
     if [ "$ARCH" = "amd64" ]; then \
     URL="https://github.com/mozilla/geckodriver/releases/download/$GECKO_VER/geckodriver-$GECKO_VER-linux64.tar.gz"; \
     elif [ "$ARCH" = "arm64" ]; then \
@@ -41,7 +41,7 @@ WORKDIR /app
 RUN chmod 777 /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
 
