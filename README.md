@@ -17,6 +17,8 @@ Botifler is an automated bot for completing daily tasks on CodeLearn. It is robu
 
 *   **Docker** & **Docker Compose**
 *   **Git**
+*   **Python 3** (host, for `solve_daily.py`)
+*   **Antigravity CLI (`agy`)**: Required for the AI exercise solver (`solve_daily.py`).
 *   **(Optional) `xorg-xhost`**: Required only if you want to see the browser window (GUI mode) on Linux.
     *   Arch Linux: `sudo pacman -S xorg-xhost`
     *   Ubuntu/Debian: `sudo apt install x11-xserver-utils`
@@ -50,6 +52,14 @@ python main.py
     BOT_CYCLES=4
     BOT_HEADLESS=false  # Set to 'true' for invisible mode, 'false' to see the browser
     ```
+
+3.  **Configure Antigravity CLI (`agy`) for the AI Solver**:
+    Make sure `agy` is installed (typically at `~/.local/bin/agy`) and authenticated on the host user that runs the bot:
+    ```bash
+    agy login
+    agy models   # Optional: check available models (default: gemini-4-hydrogen-low)
+    ```
+    If running via systemd, ensure the service runs as that same user (e.g. `User=anomalia`) so `agy` can access your credentials. You can override the model with `AGY_MODEL=<model_name>` or `--model`.
 
 ## Usage
 
