@@ -84,5 +84,7 @@ echo "[*] Building..."
 $SUDO_CMD docker build -t $IMAGE_NAME .
 
 echo "[*] Running..."
-# Usar exec para reemplazar el proceso del shell con docker
-exec $SUDO_CMD docker "${DOCKER_ARGS[@]}" $IMAGE_NAME
+$SUDO_CMD docker "${DOCKER_ARGS[@]}" $IMAGE_NAME
+
+echo "[*] Running AI exercise solver..."
+python3 /home/anomalia/botifler/solve_daily.py --skip-daily-games
