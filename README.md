@@ -59,7 +59,7 @@ python main.py
     agy login
     agy models   # Optional: check available models (default: gemini-4-hydrogen-low)
     ```
-    If running via systemd, ensure the service runs as that same user (e.g. `User=anomalia`) so `agy` can access your credentials. You can override the model with `AGY_MODEL=<model_name>` or `--model`.
+    If running via systemd, ensure the service runs as that same user (e.g. `User=youruser`) so `agy` can access your credentials. You can override the model with `AGY_MODEL=<model_name>` or `--model`.
 
 ## Usage
 
