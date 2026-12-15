@@ -193,6 +193,48 @@ def collect_feedback(driver: webdriver.Firefox) -> str:
     return " | ".join(parts)[:600]
 
 
+def is_success_feedback(fb: str) -> bool:
+    low = (fb or "").lower()
+    markers = [
+        "¡ejercicio guardado!",
+        "ejercicio guardado",
+        "puntos obtenidos",
+        "ya has completado",
+        "ejercicio superado",
+        "¡correcto!",
+        "respuesta correcta",
+    ]
+    return any(m in low for m in markers)
+
+
+def is_turtle_exercise(starter: str, statement: str, course_name: str) -> bool:
+    if "¡a todo caparazón!" in (course_name or "").lower():
+        return True
+    combined = f"{starter}\n{statement}".lower()
+    return any(kw in combined for kw in ["import turtle", "from turtle", "turtle."])
+
+
+def has_visual_elements(driver: webdriver.Firefox) -> bool:
+    return bool(driver.execute_script("""
+        const root = document.querySelector(".card-statement, .statement, #statement, .page-content");
+        if (!root) return false;
+        for (const el of root.querySelectorAll("img, svg")) {
+            if (el.closest('[id^="card_help_"]')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width > 24 && r.height > 24) return true;
+        }
+        return false;
+    """))
+
+
+def capture_exercise_screenshot_b64(driver: webdriver.Firefox) -> str:
+    try:
+        el = driver.find_element(By.CSS_SELECTOR, ".page-content")
+        return el.screenshot_as_base64
+    except Exception:
+        return driver.get_screenshot_as_base64()
+
+
 def detect_exercise(driver: webdriver.Firefox, unsupported_keywords: list) -> dict:
     url = driver.current_url
     if any(kw in url.lower() for kw in unsupported_keywords):
@@ -212,12 +254,27 @@ def detect_exercise(driver: webdriver.Firefox, unsupported_keywords: list) -> di
         options = []
         for r in radios:
             rid = r.get_attribute("id") or ""
-            lbl = driver.execute_script("""
+            rname = r.get_attribute("name") or "default"
+            meta = driver.execute_script("""
                 const el = arguments[0];
                 const p = el.closest("label, .answer-container, li, div, tr");
-                return p ? p.innerText.replace(/\\s+/g, " ").trim() : "";
+                const lbl = p ? p.innerText.replace(/\\s+/g, " ").trim() : "";
+                const img = p ? p.querySelector("img") : null;
+                return {
+                    label: lbl,
+                    has_image: Boolean(img),
+                    img_alt: img ? (img.alt || "") : "",
+                    img_src: img ? (img.getAttribute("src") || "") : ""
+                };
             """, r)
-            options.append({"id": rid, "label": lbl})
+            options.append({
+                "id": rid,
+                "name": rname,
+                "label": meta["label"],
+                "has_image": meta["has_image"],
+                "img_alt": meta["img_alt"],
+                "img_src": meta["img_src"],
+            })
         return {"kind": "test_card", "options": options}
 
     # Check for text/number inputs inside main content
@@ -256,7 +313,14 @@ def wait_for_grading(driver: webdriver.Firefox, timeout: int = 25) -> str:
     return collect_feedback(driver)
 
 
-def check_completed(driver: webdriver.Firefox, chapter_url: str, exercise_url: str) -> tuple[bool, str]:
+def check_completed(
+    driver: webdriver.Firefox,
+    chapter_url: str,
+    exercise_url: str,
+    initial_fb: str = "",
+) -> tuple[bool, str]:
+    if initial_fb and is_success_feedback(initial_fb):
+        return True, initial_fb
     driver.get(chapter_url)
     time.sleep(2)
     if is_no_more(driver):
@@ -267,15 +331,69 @@ def check_completed(driver: webdriver.Firefox, chapter_url: str, exercise_url: s
     driver.get(exercise_url)
     time.sleep(1.5)
     fb = collect_feedback(driver)
-    if "ya has completado" in fb.lower() or "ejercicio superado" in fb.lower():
+    if is_success_feedback(fb):
         return True, fb
     return False, fb
+
+
+def submit_and_verify(
+    driver: webdriver.Firefox,
+    ch_url: str,
+    ex_url: str,
+    grading_timeout: int,
+) -> tuple[bool, str, str]:
+    save_btn = driver.find_element(By.ID, "save_btn")
+    driver.execute_script("arguments[0].click();", save_btn)
+    time.sleep(1.5)
+    confirm_send_modal(driver)
+    fb = wait_for_grading(driver, timeout=grading_timeout)
+    ok, detail = check_completed(driver, ch_url, ex_url, initial_fb=fb)
+    return ok, detail, fb
+
+
+def load_blacklisted_course_ids(path: str | None) -> set[int]:
+    if not path or not os.path.exists(path):
+        return set()
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return {
+        int(cid)
+        for cid, entry in data.items()
+        if isinstance(entry, dict) and entry.get("blacklisted")
+    }
+
+
+def select_and_verify_radios(driver: webdriver.Firefox, radio_ids: list[str], options: list[dict]) -> tuple[bool, str]:
+    if not radio_ids:
+        return False, "No se recibió ningún radio_id"
+    for rid in radio_ids:
+        driver.execute_script(
+            'const r = document.querySelector(\'input[type="radio"][id="\' + arguments[0] + \'"]\'); if (r) r.click();',
+            str(rid),
+        )
+    time.sleep(0.3)
+    expected_groups = {o.get("name") or "default" for o in options}
+    missing = driver.execute_script("""
+        const groups = arguments[0];
+        const missing = [];
+        for (const g of groups) {
+            const sel = g === "default"
+                ? 'input[type="radio"]:checked'
+                : 'input[type="radio"][name="' + g + '"]:checked';
+            if (!document.querySelector(sel)) missing.push(g);
+        }
+        return missing;
+    """, list(expected_groups))
+    if missing:
+        return False, f"Faltan grupos de radio por marcar: {missing}"
+    return True, ""
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--failed", required=True)
+    parser.add_argument("--blacklist", default=None)
     parser.add_argument("--max-exercises", type=int, default=10)
     args = parser.parse_args()
 
@@ -287,8 +405,10 @@ def main():
     else:
         failed_urls = set()
 
+    blacklisted_cids = load_blacklisted_course_ids(args.blacklist)
     max_ex = min(args.max_exercises, cfg.get("max_exercises_per_run", 10))
     max_retries = cfg.get("max_retries_per_exercise", 1)
+    max_course_failures = cfg.get("max_course_failures", 5)
     unsupported_kw = cfg.get("unsupported_url_keywords", [])
 
     driver = setup_driver()
@@ -303,6 +423,14 @@ def main():
 
             cid = course["id"]
             cname = course["name"]
+            if not course.get("enabled", True):
+                log(f"Saltando curso deshabilitado: {cname} (id={cid})")
+                continue
+            if cid in blacklisted_cids:
+                log(f"Saltando curso en blacklist: {cname} (id={cid})")
+                continue
+
+            course_failures_in_run = 0
             driver.get(f"https://fun.codelearn.es/course/{cid}")
             time.sleep(2)
             if is_no_more(driver):
@@ -324,6 +452,9 @@ def main():
             for ch_url in chapter_urls:
                 if solved_count >= max_ex:
                     break
+                if course_failures_in_run >= min(3, max_course_failures):
+                    log(f"Circuit breaker: {course_failures_in_run} fallos seguidos en {cname}, saltando al siguiente curso.")
+                    break
 
                 driver.get(ch_url)
                 time.sleep(2)
@@ -341,14 +472,22 @@ def main():
                     continue
 
                 statement = extract_clean_statement(driver)
+                if is_turtle_exercise(info.get("starter_code", ""), statement, cname):
+                    log(f"Saltando ejercicio de Turtle: {ex_url}")
+                    continue
+
                 theory = extract_theory_sheets(driver)
+                needs_visual = has_visual_elements(driver) or any(
+                    o.get("has_image") for o in info.get("options", [])
+                )
+                screenshot_b64 = capture_exercise_screenshot_b64(driver) if needs_visual else None
 
                 attempt = 0
                 last_error = ""
                 succeeded = False
 
                 while attempt <= max_retries:
-                    ipc_send({
+                    solve_payload = {
                         "event": "solve",
                         "course_id": cid,
                         "course_name": cname,
@@ -362,11 +501,18 @@ def main():
                         "inputs": info.get("inputs", []),
                         "attempt": attempt,
                         "previous_error": last_error,
-                    })
+                    }
+                    if screenshot_b64:
+                        solve_payload["screenshot_b64"] = screenshot_b64
+                    ipc_send(solve_payload)
 
                     reply = ipc_recv()
                     if reply.get("action") == "abort":
                         return
+                    if reply.get("action") == "retry":
+                        last_error = reply.get("reason", "Error de validación local")
+                        attempt += 1
+                        continue
                     if reply.get("action") == "skip":
                         last_error = reply.get("reason", "Saltado por el orquestador")
                         break
@@ -374,7 +520,6 @@ def main():
                     if info["kind"] == "code":
                         human_type_codemirror(driver, reply["code"])
                         time.sleep(0.5)
-                        # Test execution first if execute-btn exists
                         exec_btns = driver.find_elements(By.ID, "execute-btn")
                         if exec_btns and exec_btns[0].is_displayed():
                             driver.execute_script("arguments[0].click();", exec_btns[0])
@@ -385,15 +530,11 @@ def main():
                                 attempt += 1
                                 continue
 
-                        save_btn = driver.find_element(By.ID, "save_btn")
-                        driver.execute_script("arguments[0].click();", save_btn)
-                        time.sleep(1.5)
-                        confirm_send_modal(driver)
-                        fb = wait_for_grading(driver, timeout=25)
-                        ok, detail = check_completed(driver, ch_url, ex_url)
+                        ok, detail, fb = submit_and_verify(driver, ch_url, ex_url, grading_timeout=25)
                         if ok:
                             succeeded = True
                             solved_count += 1
+                            course_failures_in_run = 0
                             ipc_send({"event": "solved", "exercise_url": ex_url, "detail": detail})
                             if detail == "no_more":
                                 ipc_send({"event": "no_more", "course_id": cid, "chapter_url": ch_url})
@@ -403,28 +544,26 @@ def main():
                         attempt += 1
 
                     elif info["kind"] == "test_card":
-                        rid = str(reply["radio_id"])
-                        driver.execute_script(
-                            'const r = document.querySelector(\'input[type="radio"][id="\' + arguments[0] + \'"]\'); if (r) r.click();',
-                            rid,
-                        )
-                        time.sleep(0.4)
-                        save_btn = driver.find_element(By.ID, "save_btn")
-                        driver.execute_script("arguments[0].click();", save_btn)
-                        time.sleep(1.5)
-                        confirm_send_modal(driver)
-                        fb = wait_for_grading(driver, timeout=15)
-                        ok, detail = check_completed(driver, ch_url, ex_url)
+                        radio_ids = reply.get("radio_ids") or ([reply["radio_id"]] if "radio_id" in reply else [])
+                        sel_ok, sel_err = select_and_verify_radios(driver, radio_ids, info.get("options", []))
+                        if not sel_ok:
+                            last_error = sel_err
+                            attempt += 1
+                            continue
+
+                        ok, detail, fb = submit_and_verify(driver, ch_url, ex_url, grading_timeout=15)
                         if ok:
                             succeeded = True
                             solved_count += 1
+                            course_failures_in_run = 0
                             ipc_send({"event": "solved", "exercise_url": ex_url, "detail": detail})
                             if detail == "no_more":
                                 ipc_send({"event": "no_more", "course_id": cid, "chapter_url": ch_url})
                                 return
                             break
+                        # No reintentar test_card tras rechazo del servidor para no perder puntos extra
                         last_error = fb or detail or "Respuesta incorrecta"
-                        attempt += 1
+                        break
 
                     elif info["kind"] == "input_card":
                         answers = reply.get("inputs", [])
@@ -433,18 +572,19 @@ def main():
                             return Array.from(pc.querySelectorAll("input[type=text], input[type=number]"))
                                 .filter(i => i.id !== "opinion" && i.id !== "input-course-search" && i.offsetParent !== null);
                         """)
+                        if len(answers) != len(input_els) or any(str(a).strip() == "" for a in answers):
+                            last_error = f"Número o contenido de respuestas inválido ({len(answers)} vs {len(input_els)} campos)"
+                            attempt += 1
+                            continue
+
                         for el, val in zip(input_els, answers):
                             human_type_input(el, str(val))
                         time.sleep(0.4)
-                        save_btn = driver.find_element(By.ID, "save_btn")
-                        driver.execute_script("arguments[0].click();", save_btn)
-                        time.sleep(1.5)
-                        confirm_send_modal(driver)
-                        fb = wait_for_grading(driver, timeout=15)
-                        ok, detail = check_completed(driver, ch_url, ex_url)
+                        ok, detail, fb = submit_and_verify(driver, ch_url, ex_url, grading_timeout=15)
                         if ok:
                             succeeded = True
                             solved_count += 1
+                            course_failures_in_run = 0
                             ipc_send({"event": "solved", "exercise_url": ex_url, "detail": detail})
                             if detail == "no_more":
                                 ipc_send({"event": "no_more", "course_id": cid, "chapter_url": ch_url})
@@ -455,6 +595,7 @@ def main():
 
                 if not succeeded:
                     failed_urls.add(ex_url)
+                    course_failures_in_run += 1
                     ipc_send({
                         "event": "failed",
                         "course_id": cid,

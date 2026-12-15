@@ -5,7 +5,7 @@ Requires=docker.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/anomalia/Codigos-Python/agustin-automaton
+WorkingDirectory=/home/anomalia/botifler
 # Build ensure the image is up to date (optional, but good for dev)
 ExecStartPre=/usr/bin/docker compose build
 # Run the bot

@@ -12,7 +12,7 @@ Reglas obligatorias para resolver ejercicios de CodeLearn:
    - Devuelve únicamente código limpio, completo y ejecutable (sin bloques Markdown ```).
 
 3. **Ejercicios tipo test (`test_card`):**
-   - Elige el `radio_id` exacto de la opción correcta.
+   - Devuelve en `radio_ids` la lista con el `id` exacto de la opción correcta por cada pregunta/grupo distinto de la página (algunos test tienen varias preguntas en la misma página).
 
 4. **Ejercicios de rellenar huecos / matemáticas (`input_card`):**
    - Devuelve la lista de respuestas en el orden exacto de los campos del formulario, sin unidades ni texto extra salvo que el enunciado lo pida.
