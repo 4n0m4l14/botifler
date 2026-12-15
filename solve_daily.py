@@ -103,12 +103,19 @@ def solve_with_agy(ex: dict, rules: str, model: str) -> dict:
         retry_txt = f"\n\nINTENTO ANTERIOR FALLÓ CON ESTE ERROR:\n{ex['previous_error']}\nCorrige la solución teniendo en cuenta este error."
 
     screenshot_path = save_screenshot_if_present(ex)
+    visual_info = ex.get("visual_info") or {}
     visual_txt = ""
     extra_dirs = None
     if screenshot_path:
         extra_dirs = [STATE_DIR]
+        where = []
+        if visual_info.get("in_statement"):
+            where.append("enunciado")
+        if visual_info.get("in_answers"):
+            where.append("respuestas")
+        where_txt = " y ".join(where) if where else "enunciado o respuestas"
         visual_txt = (
-            f"\n\nSOPORTE VISUAL: Este ejercicio contiene imágenes o diagramas. "
+            f"\n\nSOPORTE VISUAL: Este ejercicio contiene imágenes o diagramas en {where_txt}. "
             f"Lee la captura en {screenshot_path} con `read_file` antes de responder."
         )
 

@@ -214,17 +214,83 @@ def is_turtle_exercise(starter: str, statement: str, course_name: str) -> bool:
     return any(kw in combined for kw in ["import turtle", "from turtle", "turtle."])
 
 
-def has_visual_elements(driver: webdriver.Firefox) -> bool:
-    return bool(driver.execute_script("""
-        const root = document.querySelector(".card-statement, .statement, #statement, .page-content");
-        if (!root) return false;
-        for (const el of root.querySelectorAll("img, svg")) {
-            if (el.closest('[id^="card_help_"]')) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width > 24 && r.height > 24) return true;
+def inspect_visual_elements(driver: webdriver.Firefox) -> dict:
+    return driver.execute_script("""
+        const roots = Array.from(
+            document.querySelectorAll(".card-statement, .statement, #statement, .page-content")
+        );
+        const scanRoots = roots.length ? roots : [document.body];
+        const seen = new Set();
+        let inStatement = false;
+        let inAnswers = false;
+        let imageCount = 0;
+
+        for (const root of scanRoots) {
+            for (const el of root.querySelectorAll("img, svg, canvas, video, picture")) {
+                if (seen.has(el)) continue;
+                seen.add(el);
+                if (el.closest('[id^="card_help_"]')) continue;
+                const st = window.getComputedStyle(el);
+                if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") continue;
+
+                const r = el.getBoundingClientRect();
+                const isLoadingImg = el.tagName === "IMG" && !el.complete && Boolean(el.getAttribute("src"));
+                if (!isLoadingImg && (r.width <= 24 || r.height <= 24)) continue;
+
+                imageCount++;
+                if (el.closest(".answers, .answer-container, .answer, label, [class*='answer'], [class*='option']")) {
+                    inAnswers = true;
+                } else {
+                    inStatement = true;
+                }
+            }
+            for (const el of root.querySelectorAll("*")) {
+                if (el.closest('[id^="card_help_"]')) continue;
+                const bg = window.getComputedStyle(el).backgroundImage;
+                if (!bg || bg === "none" || !bg.includes("url(")) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 24 || r.height <= 24) continue;
+                imageCount++;
+                if (el.closest(".answers, .answer-container, .answer, label, [class*='answer'], [class*='option']")) {
+                    inAnswers = true;
+                } else {
+                    inStatement = true;
+                }
+            }
         }
-        return false;
-    """))
+        return {
+            has_visual: imageCount > 0,
+            in_statement: inStatement,
+            in_answers: inAnswers,
+            image_count: imageCount
+        };
+    """)
+
+
+def has_visual_elements(driver: webdriver.Firefox) -> bool:
+    return bool(inspect_visual_elements(driver).get("has_visual"))
+
+
+def is_theory_card(driver: webdriver.Firefox) -> tuple[bool, str]:
+    url = driver.current_url.lower()
+    theory_url_markers = ["/theory", "/card_help", "/help_card", "/explanation", "/tutorial"]
+    if any(m in url for m in theory_url_markers):
+        return True, "URL de ficha de teoría"
+
+    res = driver.execute_script("""
+        const hasSaveBtn = Array.from(document.querySelectorAll("#save_btn")).some(el => el.offsetParent !== null);
+        const hasCm = document.querySelectorAll(".CodeMirror").length > 0;
+        const hasRadios = document.querySelectorAll("input[type=radio]").length > 0;
+        const pc = document.querySelector(".page-content") || document.body;
+        const hasExerciseInputs = Array.from(pc.querySelectorAll("input[type=text], input[type=number]"))
+            .some(i => i.id !== "opinion" && i.id !== "input-course-search" && i.offsetParent !== null);
+        const hasHelpCard = document.querySelectorAll('[id^="card_help_"], .theory, .card-theory, .card-help').length > 0;
+        return {hasSaveBtn, hasCm, hasRadios, hasExerciseInputs, hasHelpCard};
+    """)
+    if not res["hasSaveBtn"] and not res["hasCm"]:
+        if res["hasHelpCard"] or (not res["hasRadios"] and not res["hasExerciseInputs"]):
+            return True, "Página sin botón de envío ni editor (ficha de teoría/lectura)"
+    return False, ""
 
 
 def capture_exercise_screenshot_b64(driver: webdriver.Firefox) -> str:
@@ -239,6 +305,10 @@ def detect_exercise(driver: webdriver.Firefox, unsupported_keywords: list) -> di
     url = driver.current_url
     if any(kw in url.lower() for kw in unsupported_keywords):
         return {"kind": "unsupported", "reason": "URL de tipo visual/bloques excluido"}
+
+    theory_flag, theory_reason = is_theory_card(driver)
+    if theory_flag:
+        return {"kind": "theory_card", "reason": theory_reason}
 
     has_cm = len(driver.find_elements(By.CSS_SELECTOR, ".CodeMirror")) > 0
     radios = driver.find_elements(By.CSS_SELECTOR, "input[type=radio]")
@@ -257,14 +327,15 @@ def detect_exercise(driver: webdriver.Firefox, unsupported_keywords: list) -> di
             rname = r.get_attribute("name") or "default"
             meta = driver.execute_script("""
                 const el = arguments[0];
-                const p = el.closest("label, .answer-container, li, div, tr");
+                const p = el.closest("label, .answer-container, .answer, li, tr") || el.closest("div");
                 const lbl = p ? p.innerText.replace(/\\s+/g, " ").trim() : "";
-                const img = p ? p.querySelector("img") : null;
+                const media = p ? p.querySelector("img, svg, canvas") : null;
+                const isImg = media && media.tagName === "IMG";
                 return {
                     label: lbl,
-                    has_image: Boolean(img),
-                    img_alt: img ? (img.alt || "") : "",
-                    img_src: img ? (img.getAttribute("src") || "") : ""
+                    has_image: Boolean(media),
+                    img_alt: isImg ? (media.alt || "") : (media ? media.tagName.toLowerCase() : ""),
+                    img_src: isImg ? (media.getAttribute("src") || "") : ""
                 };
             """, r)
             options.append({
@@ -467,6 +538,9 @@ def main():
                     continue
 
                 info = detect_exercise(driver, unsupported_kw)
+                if info["kind"] == "theory_card":
+                    log(f"Saltando ficha de teoría (no es un ejercicio): {ex_url} ({info['reason']})")
+                    continue
                 if info["kind"] == "unsupported":
                     log(f"Saltando no soportado: {ex_url} ({info['reason']})")
                     continue
@@ -477,10 +551,11 @@ def main():
                     continue
 
                 theory = extract_theory_sheets(driver)
-                needs_visual = has_visual_elements(driver) or any(
-                    o.get("has_image") for o in info.get("options", [])
-                )
-                screenshot_b64 = capture_exercise_screenshot_b64(driver) if needs_visual else None
+                visual_info = inspect_visual_elements(driver)
+                if any(o.get("has_image") for o in info.get("options", [])):
+                    visual_info["has_visual"] = True
+                    visual_info["in_answers"] = True
+                screenshot_b64 = capture_exercise_screenshot_b64(driver) if visual_info["has_visual"] else None
 
                 attempt = 0
                 last_error = ""
@@ -499,6 +574,7 @@ def main():
                         "starter_code": info.get("starter_code", ""),
                         "options": info.get("options", []),
                         "inputs": info.get("inputs", []),
+                        "visual_info": visual_info,
                         "attempt": attempt,
                         "previous_error": last_error,
                     }
