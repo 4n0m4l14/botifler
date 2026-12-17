@@ -460,12 +460,106 @@ def select_and_verify_radios(driver: webdriver.Firefox, radio_ids: list[str], op
     return True, ""
 
 
+def is_already_completed(driver: webdriver.Firefox) -> bool:
+    """Detecta si el ejercicio actual ya estaba completado previamente."""
+    fb = collect_feedback(driver)
+    if "ya has completado" in fb.lower():
+        return True
+    try:
+        return bool(driver.execute_script("""
+            const pc = document.querySelector(".page-content") || document.body;
+            const txt = (pc.innerText || "").toLowerCase();
+            return txt.includes("ya has completado");
+        """))
+    except Exception:
+        return False
+
+
+def resubmit_without_wait(driver: webdriver.Firefox):
+    """Vuelve a enviar un ejercicio ya hecho sin esperar tiempo mínimo."""
+    try:
+        btns = driver.find_elements(By.ID, "save_btn")
+        for b in btns:
+            if b.is_displayed():
+                driver.execute_script("arguments[0].click();", b)
+                time.sleep(1.2)
+                confirm_send_modal(driver)
+                time.sleep(1.5)
+                break
+    except Exception as e:
+        log(f"Aviso reenviando ejercicio ya completado: {e}")
+
+
+def click_next_exercise(driver: webdriver.Firefox) -> bool:
+    """Hace clic en 'Siguiente ejercicio' (o equivalente) y devuelve True si cambió la URL."""
+    prev_url = driver.current_url
+    try:
+        clicked = driver.execute_script("""
+            const candidates = Array.from(document.querySelectorAll("a, button"));
+            for (const el of candidates) {
+                if (el.offsetParent === null) continue;
+                const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
+                if (txt.includes("siguiente ejercicio") || txt === "siguiente" || txt === "continuar") {
+                    el.click();
+                    return true;
+                }
+            }
+            return false;
+        """)
+    except Exception:
+        return False
+    if not clicked:
+        return False
+    time.sleep(2)
+    return driver.current_url != prev_url
+
+
+def extract_theory_page(driver: webdriver.Firefox) -> tuple[str, str]:
+    """Extrae título y contenido de una ficha de teoría para guardarlo en el lore."""
+    try:
+        data = driver.execute_script("""
+            const pc = document.querySelector(".page-content") || document.body;
+            const titleEl = pc.querySelector("h1, h2, h3, .card-title, .widget-title");
+            const title = titleEl ? titleEl.innerText.trim() : document.title;
+            const clone = pc.cloneNode(true);
+            for (const sel of ["script", "style", "nav", ".breadcrumb", ".btn", "button"]) {
+                clone.querySelectorAll(sel).forEach(n => n.remove());
+            }
+            const content = (clone.innerText || "").replace(/\\n{3,}/g, "\\n\\n").trim();
+            return {title: title || "Ficha de teoría", content: content.slice(0, 6000)};
+        """)
+        return data.get("title", "Ficha de teoría"), data.get("content", "")
+    except Exception:
+        return "Ficha de teoría", ""
+
+
+def summarize_action(kind: str, reply: dict, options: list | None = None) -> str:
+    """Resume qué acción o respuesta se ha enviado en un ejercicio."""
+    if kind == "code":
+        code = (reply.get("code") or "").strip()
+        lines = code.splitlines()
+        preview = " | ".join(l.strip() for l in lines[:3] if l.strip())
+        if len(lines) > 3:
+            preview += f" ... ({len(lines)} líneas)"
+        return f"Código enviado: {preview[:220]}"
+    if kind == "test_card":
+        rids = reply.get("radio_ids") or ([reply["radio_id"]] if "radio_id" in reply else [])
+        opt_map = {str(o.get("id")): o.get("label", "") for o in (options or [])}
+        chosen = [f"{rid} ({opt_map[str(rid)][:60]})" if str(rid) in opt_map else str(rid) for rid in rids]
+        return f"Opciones seleccionadas: {', '.join(chosen)}"
+    if kind == "input_card":
+        vals = [str(v) for v in reply.get("inputs", [])]
+        return f"Respuestas introducidas: {', '.join(vals)}"
+    return f"Acción: {reply.get('action', '')}"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--failed", required=True)
     parser.add_argument("--blacklist", default=None)
     parser.add_argument("--max-exercises", type=int, default=10)
+    parser.add_argument("--course-limits", default=None, help="JSON dict {course_id: max_exercises}")
     args = parser.parse_args()
 
     with open(args.config, "r", encoding="utf-8") as f:
@@ -477,9 +571,16 @@ def main():
         failed_urls = set()
 
     blacklisted_cids = load_blacklisted_course_ids(args.blacklist)
-    max_ex = min(args.max_exercises, cfg.get("max_exercises_per_run", 10))
+    course_limits = None
+    if args.course_limits:
+        raw_limits = json.loads(args.course_limits)
+        course_limits = {int(k): int(v) for k, v in raw_limits.items() if int(v) > 0}
+        max_ex = sum(course_limits.values())
+    else:
+        max_ex = min(args.max_exercises, cfg.get("max_exercises_per_run", 10))
     max_retries = cfg.get("max_retries_per_exercise", 1)
     max_course_failures = cfg.get("max_course_failures", 5)
+    min_code_seconds = float(cfg.get("min_code_seconds", 60))
     unsupported_kw = cfg.get("unsupported_url_keywords", [])
 
     driver = setup_driver()
@@ -487,6 +588,7 @@ def main():
 
     try:
         login(driver)
+        ipc_send({"event": "connected", "user": os.environ.get("BOT_USER", "")})
 
         for course in sorted(cfg["courses"], key=lambda c: c["priority"]):
             if solved_count >= max_ex:
@@ -494,13 +596,20 @@ def main():
 
             cid = course["id"]
             cname = course["name"]
-            if not course.get("enabled", True):
-                log(f"Saltando curso deshabilitado: {cname} (id={cid})")
-                continue
-            if cid in blacklisted_cids:
-                log(f"Saltando curso en blacklist: {cname} (id={cid})")
-                continue
+            if course_limits is not None:
+                if cid not in course_limits:
+                    continue
+                course_target = course_limits[cid]
+            else:
+                course_target = max_ex
+                if not course.get("enabled", True):
+                    log(f"Saltando curso deshabilitado: {cname} (id={cid})")
+                    continue
+                if cid in blacklisted_cids:
+                    log(f"Saltando curso en blacklist: {cname} (id={cid})")
+                    continue
 
+            course_solved = 0
             course_failures_in_run = 0
             driver.get(f"https://fun.codelearn.es/course/{cid}")
             time.sleep(2)
@@ -521,7 +630,7 @@ def main():
             """)
 
             for ch_url in chapter_urls:
-                if solved_count >= max_ex:
+                if solved_count >= max_ex or course_solved >= course_target:
                     break
                 if course_failures_in_run >= min(3, max_course_failures):
                     log(f"Circuit breaker: {course_failures_in_run} fallos seguidos en {cname}, saltando al siguiente curso.")
@@ -529,18 +638,56 @@ def main():
 
                 driver.get(ch_url)
                 time.sleep(2)
-                if is_no_more(driver):
-                    ipc_send({"event": "no_more", "course_id": cid, "chapter_url": ch_url})
-                    return
 
-                ex_url = driver.current_url
-                if "/chapter/" in ex_url or "/course/" in ex_url or ex_url in failed_urls:
+                info = None
+                ex_url = None
+                for _step in range(30):
+                    if is_no_more(driver):
+                        ipc_send({"event": "no_more", "course_id": cid, "chapter_url": ch_url})
+                        return
+
+                    cur_url = driver.current_url
+                    if "/chapter/" in cur_url or "/course/" in cur_url or cur_url in failed_urls:
+                        break
+
+                    if is_already_completed(driver):
+                        log(f"Ejercicio ya completado (no cuenta): {cur_url} -> reenviando sin espera y pasando al siguiente...")
+                        ipc_send({
+                            "event": "already_completed",
+                            "course_id": cid,
+                            "course_name": cname,
+                            "exercise_url": cur_url,
+                        })
+                        resubmit_without_wait(driver)
+                        if not click_next_exercise(driver):
+                            break
+                        continue
+
+                    cand_info = detect_exercise(driver, unsupported_kw)
+                    if cand_info["kind"] == "theory_card":
+                        title, content = extract_theory_page(driver)
+                        log(f"Ficha de teoría (no cuenta como ejercicio): {cur_url} -> guardando en lore...")
+                        ipc_send({
+                            "event": "theory_card",
+                            "course_id": cid,
+                            "course_name": cname,
+                            "exercise_url": cur_url,
+                            "title": title,
+                            "content": content,
+                        })
+                        if not click_next_exercise(driver):
+                            break
+                        continue
+
+                    info = cand_info
+                    ex_url = cur_url
+                    break
+
+                if not ex_url or not info:
                     continue
 
-                info = detect_exercise(driver, unsupported_kw)
-                if info["kind"] == "theory_card":
-                    log(f"Saltando ficha de teoría (no es un ejercicio): {ex_url} ({info['reason']})")
-                    continue
+                exercise_opened_at = time.monotonic()
+
                 if info["kind"] == "unsupported":
                     log(f"Saltando no soportado: {ex_url} ({info['reason']})")
                     continue
@@ -559,6 +706,7 @@ def main():
 
                 attempt = 0
                 last_error = ""
+                last_action_summary = ""
                 succeeded = False
 
                 while attempt <= max_retries:
@@ -594,6 +742,7 @@ def main():
                         break
 
                     if info["kind"] == "code":
+                        last_action_summary = summarize_action("code", reply)
                         human_type_codemirror(driver, reply["code"])
                         time.sleep(0.5)
                         exec_btns = driver.find_elements(By.ID, "execute-btn")
@@ -606,12 +755,31 @@ def main():
                                 attempt += 1
                                 continue
 
+                        if min_code_seconds > 0:
+                            target_elapsed = random.uniform(min_code_seconds, min_code_seconds + 6)
+                            elapsed = time.monotonic() - exercise_opened_at
+                            if elapsed < target_elapsed:
+                                wait_s = target_elapsed - elapsed
+                                log(f"Esperando {wait_s:.1f}s para cumplir el tiempo mínimo (~{int(min_code_seconds)}s) antes de enviar...")
+                                time.sleep(wait_s)
+
                         ok, detail, fb = submit_and_verify(driver, ch_url, ex_url, grading_timeout=25)
                         if ok:
                             succeeded = True
                             solved_count += 1
+                            course_solved += 1
                             course_failures_in_run = 0
-                            ipc_send({"event": "solved", "exercise_url": ex_url, "detail": detail})
+                            ipc_send({
+                                "event": "solved",
+                                "course_id": cid,
+                                "course_name": cname,
+                                "kind": info["kind"],
+                                "exercise_url": ex_url,
+                                "statement_preview": statement[:200],
+                                "action_summary": last_action_summary,
+                                "attempts": attempt + 1,
+                                "detail": detail,
+                            })
                             if detail == "no_more":
                                 ipc_send({"event": "no_more", "course_id": cid, "chapter_url": ch_url})
                                 return
@@ -620,6 +788,7 @@ def main():
                         attempt += 1
 
                     elif info["kind"] == "test_card":
+                        last_action_summary = summarize_action("test_card", reply, info.get("options", []))
                         radio_ids = reply.get("radio_ids") or ([reply["radio_id"]] if "radio_id" in reply else [])
                         sel_ok, sel_err = select_and_verify_radios(driver, radio_ids, info.get("options", []))
                         if not sel_ok:
@@ -631,8 +800,19 @@ def main():
                         if ok:
                             succeeded = True
                             solved_count += 1
+                            course_solved += 1
                             course_failures_in_run = 0
-                            ipc_send({"event": "solved", "exercise_url": ex_url, "detail": detail})
+                            ipc_send({
+                                "event": "solved",
+                                "course_id": cid,
+                                "course_name": cname,
+                                "kind": info["kind"],
+                                "exercise_url": ex_url,
+                                "statement_preview": statement[:200],
+                                "action_summary": last_action_summary,
+                                "attempts": attempt + 1,
+                                "detail": detail,
+                            })
                             if detail == "no_more":
                                 ipc_send({"event": "no_more", "course_id": cid, "chapter_url": ch_url})
                                 return
@@ -642,6 +822,7 @@ def main():
                         break
 
                     elif info["kind"] == "input_card":
+                        last_action_summary = summarize_action("input_card", reply)
                         answers = reply.get("inputs", [])
                         input_els = driver.execute_script("""
                             const pc = document.querySelector(".page-content") || document.body;
@@ -660,8 +841,19 @@ def main():
                         if ok:
                             succeeded = True
                             solved_count += 1
+                            course_solved += 1
                             course_failures_in_run = 0
-                            ipc_send({"event": "solved", "exercise_url": ex_url, "detail": detail})
+                            ipc_send({
+                                "event": "solved",
+                                "course_id": cid,
+                                "course_name": cname,
+                                "kind": info["kind"],
+                                "exercise_url": ex_url,
+                                "statement_preview": statement[:200],
+                                "action_summary": last_action_summary,
+                                "attempts": attempt + 1,
+                                "detail": detail,
+                            })
                             if detail == "no_more":
                                 ipc_send({"event": "no_more", "course_id": cid, "chapter_url": ch_url})
                                 return
@@ -679,11 +871,16 @@ def main():
                         "chapter_url": ch_url,
                         "exercise_url": ex_url,
                         "kind": info["kind"],
+                        "attempts": attempt + 1 if info["kind"] == "test_card" else attempt,
                         "statement": statement[:1000],
+                        "action_summary": last_action_summary,
                         "error": last_error,
                     })
 
         ipc_send({"event": "done", "solved_count": solved_count})
+    except Exception as e:
+        ipc_send({"event": "error", "error": str(e)})
+        raise
     finally:
         driver.quit()
 

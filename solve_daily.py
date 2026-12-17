@@ -11,12 +11,14 @@ import ast
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 
 BASE_DIR = "/home/anomalia/botifler"
 KNOWLEDGE_RULES = os.path.join(BASE_DIR, "knowledge", "rules.md")
+LORE_DIR = os.path.join(BASE_DIR, "knowledge", "lore")
 COURSES_CFG = os.path.join(BASE_DIR, "knowledge", "courses.json")
 STATE_DIR = os.path.join(BASE_DIR, "state")
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
@@ -24,8 +26,59 @@ FAILED_JSON = os.path.join(STATE_DIR, "failed_exercises.json")
 BLACKLIST_JSON = os.path.join(STATE_DIR, "course_blacklist.json")
 CURRENT_SCREENSHOT = os.path.join(STATE_DIR, "current_exercise.png")
 FAILED_MD = os.path.join(LOGS_DIR, "failed_exercises.md")
+ACTIVITY_LOG = os.path.join(LOGS_DIR, "activity.log")
+HISTORY_JSONL = os.path.join(LOGS_DIR, "history.jsonl")
 
 DEFAULT_MODEL = os.environ.get("AGY_MODEL", "gemini-4-hydrogen-low")
+
+
+def utc_now_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def utc_iso_str() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def log_activity(tag: str, message: str):
+    """Escribe una línea con timestamp en logs/activity.log."""
+    os.makedirs(LOGS_DIR, exist_ok=True)
+    with open(ACTIVITY_LOG, "a", encoding="utf-8") as f:
+        f.write(f"[{utc_now_str()}] [{tag}] {message}\n")
+
+
+def append_history(record: dict):
+    """Añade un registro JSON estructurado en logs/history.jsonl."""
+    os.makedirs(LOGS_DIR, exist_ok=True)
+    with open(HISTORY_JSONL, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def save_theory_to_lore(ev: dict) -> str:
+    """Guarda una ficha de teoría en knowledge/lore/ sin duplicar URLs ya registradas."""
+    os.makedirs(LORE_DIR, exist_ok=True)
+    cid = ev.get("course_id", "unknown")
+    cname = ev.get("course_name", f"curso_{cid}")
+    slug = re.sub(r"[^a-z0-9]+", "_", cname.lower()).strip("_")[:50]
+    lore_path = os.path.join(LORE_DIR, f"{cid}_{slug}.md")
+
+    url = ev.get("exercise_url", "")
+    title = ev.get("title") or "Ficha de teoría"
+    content = (ev.get("content") or "").strip()
+
+    if os.path.exists(lore_path):
+        with open(lore_path, "r", encoding="utf-8") as f:
+            existing = f.read()
+        if url and url in existing:
+            return lore_path
+    else:
+        with open(lore_path, "w", encoding="utf-8") as f:
+            f.write(f"# Lore de la aventura: {cname} (id={cid})\n\n")
+
+    entry = f"## {title}\n- **URL:** {url}\n- **Guardado:** {utc_now_str()}\n\n{content}\n\n---\n\n"
+    with open(lore_path, "a", encoding="utf-8") as f:
+        f.write(entry)
+    return lore_path
 
 
 def load_json_file(path: str, default):
@@ -63,7 +116,14 @@ def call_agy(prompt: str, schema: dict, model: str = DEFAULT_MODEL, extra_dirs: 
     ]
     for d in extra_dirs or []:
         cmd.extend(["--add-dir", d])
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    res = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        start_new_session=True,
+    )
     if res.returncode != 0:
         raise RuntimeError(f"agy failed ({res.returncode}): {res.stderr.strip()}")
     data = json.loads(res.stdout)
@@ -299,14 +359,12 @@ def record_failure(ev: dict, model: str, max_course_failures: int):
         f.write(entry)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--skip-daily-games", action="store_true", help="No ejecutar austins_powers/typing_race")
-    parser.add_argument("--max-exercises", type=int, default=10)
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--unblock-course", help="Desbloquea un course_id de la blacklist (o 'all') y sale")
-    args = parser.parse_args()
-
+def run_solver(
+    max_exercises: int = 10,
+    model: str = DEFAULT_MODEL,
+    course_limits: dict[int, int] | None = None,
+) -> dict:
+    """Ejecuta solver_worker en Docker, orquesta con agy y devuelve el resumen de la sesión."""
     os.makedirs(STATE_DIR, exist_ok=True)
     os.makedirs(LOGS_DIR, exist_ok=True)
     if not os.path.exists(FAILED_JSON):
@@ -314,20 +372,8 @@ def main():
     if not os.path.exists(BLACKLIST_JSON):
         save_json_file(BLACKLIST_JSON, {})
 
-    if args.unblock_course:
-        unblock_course(args.unblock_course)
-        return
-
     courses_cfg = load_json_file(COURSES_CFG, {})
     max_course_failures = courses_cfg.get("max_course_failures", 5)
-
-    if not args.skip_daily_games:
-        print("[host] Ejecutando tareas diarias base (main.py)...", flush=True)
-        subprocess.run(
-            ["docker", "compose", "run", "--rm", "bot"],
-            cwd=BASE_DIR,
-            check=False,
-        )
 
     rules = load_rules()
     docker_cmd = [
@@ -342,10 +388,23 @@ def main():
         "--config", "/app/host_botifler/knowledge/courses.json",
         "--failed", "/app/host_botifler/state/failed_exercises.json",
         "--blacklist", "/app/host_botifler/state/course_blacklist.json",
-        "--max-exercises", str(args.max_exercises),
+        "--max-exercises", str(max_exercises),
     ]
+    if course_limits:
+        docker_cmd.extend(["--course-limits", json.dumps({str(k): int(v) for k, v in course_limits.items()})])
 
     print("[host] Iniciando solver_worker...", flush=True)
+    session_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    session_stats = {
+        "session_id": session_id,
+        "solved": 0,
+        "failed": 0,
+        "connected_at": None,
+        "end_reason": "interrupted",
+        "exercises": [],
+    }
+    log_activity("INICIO", f"Iniciando solver_worker (sesión {session_id}, max_exercises={max_exercises})")
+
     proc = subprocess.Popen(
         docker_cmd,
         stdin=subprocess.PIPE,
@@ -362,10 +421,53 @@ def main():
             ev = json.loads(line)
             etype = ev.get("event")
 
-            if etype == "solve":
-                print(f"[host] Resolviendo ({ev['kind']}): {ev['exercise_url']} [intento {ev['attempt']+1}]", flush=True)
+            if etype == "connected":
+                session_stats["connected_at"] = utc_iso_str()
+                user = ev.get("user") or "desconocido"
+                print(f"[host] Conectado a CodeLearn ({user})", flush=True)
+                log_activity("CONEXIÓN", f"Conectado a CodeLearn (usuario: {user})")
+                append_history({
+                    "type": "connected",
+                    "session_id": session_id,
+                    "timestamp": session_stats["connected_at"],
+                    "user": user,
+                })
+
+            elif etype == "already_completed":
+                cname = ev.get("course_name", "")
+                print(
+                    f"[host] YA COMPLETADO (no cuenta) [{cname}]: {ev['exercise_url']} -> reenviado y avanzando",
+                    flush=True,
+                )
+                log_activity(
+                    "YA_COMPLETADO",
+                    f'Aventura: "{cname}" | Ejercicio: {ev["exercise_url"]} | Reenviado sin espera (no cuenta como intento)',
+                )
+
+            elif etype == "theory_card":
+                cname = ev.get("course_name", "")
+                lore_path = save_theory_to_lore(ev)
+                print(
+                    f"[host] TEORÍA (no cuenta) [{cname}]: {ev['exercise_url']} -> guardada en {lore_path}",
+                    flush=True,
+                )
+                log_activity(
+                    "TEORÍA",
+                    f'Aventura: "{cname}" | Ficha: {ev["exercise_url"]} | Guardada en lore: {lore_path}',
+                )
+
+            elif etype == "solve":
+                cname = ev.get("course_name", "")
+                print(
+                    f"[host] Resolviendo ({ev['kind']}) [{cname}]: {ev['exercise_url']} [intento {ev['attempt']+1}]",
+                    flush=True,
+                )
+                log_activity(
+                    "INTENTO",
+                    f'Aventura: "{cname}" | Ejercicio: {ev["exercise_url"]} | Tipo: {ev["kind"]} | Intento: {ev["attempt"]+1}',
+                )
                 try:
-                    reply = solve_with_agy(ev, rules, args.model)
+                    reply = solve_with_agy(ev, rules, model)
                 except Exception as e:
                     print(f"[host] Error llamando a agy: {e}", flush=True)
                     reply = {"action": "skip", "reason": str(e)}
@@ -373,23 +475,136 @@ def main():
                 proc.stdin.flush()
 
             elif etype == "solved":
-                print(f"[host] SUPERADO: {ev['exercise_url']} ({ev.get('detail', '')})", flush=True)
+                session_stats["solved"] += 1
+                cname = ev.get("course_name", "")
+                attempts = ev.get("attempts", 1)
+                print(f"[host] SUPERADO [{cname}]: {ev['exercise_url']} ({ev.get('detail', '')})", flush=True)
+                log_activity(
+                    "COMPLETADO",
+                    f'Aventura: "{cname}" | Ejercicio: {ev["exercise_url"]} | Tipo: {ev.get("kind", "")} | Intentos: {attempts}',
+                )
+                ex_rec = {
+                    "status": "completed",
+                    "course_id": ev.get("course_id"),
+                    "course_name": cname,
+                    "exercise_url": ev["exercise_url"],
+                    "kind": ev.get("kind", ""),
+                    "attempts": attempts,
+                    "statement_preview": ev.get("statement_preview", ""),
+                    "action_summary": ev.get("action_summary", ""),
+                    "detail": ev.get("detail", ""),
+                }
+                session_stats["exercises"].append(ex_rec)
+                append_history({
+                    "type": "exercise",
+                    "session_id": session_id,
+                    "timestamp": utc_iso_str(),
+                    **ex_rec,
+                })
 
             elif etype == "failed":
-                print(f"[host] FALLIDO: {ev['exercise_url']} -> documentando...", flush=True)
-                record_failure(ev, args.model, max_course_failures)
+                session_stats["failed"] += 1
+                cname = ev.get("course_name", "")
+                attempts = ev.get("attempts", 1)
+                err_short = (ev.get("error") or "").replace("\n", " ")[:200]
+                print(f"[host] FALLIDO [{cname}]: {ev['exercise_url']} -> documentando...", flush=True)
+                log_activity(
+                    "FALLIDO",
+                    f'Aventura: "{cname}" | Ejercicio: {ev["exercise_url"]} | Tipo: {ev.get("kind", "")} | Intentos: {attempts} | Error: {err_short}',
+                )
+                ex_rec = {
+                    "status": "failed",
+                    "course_id": ev.get("course_id"),
+                    "course_name": cname,
+                    "exercise_url": ev["exercise_url"],
+                    "kind": ev.get("kind", ""),
+                    "attempts": attempts,
+                    "statement_preview": (ev.get("statement") or "")[:200],
+                    "action_summary": ev.get("action_summary", ""),
+                    "error": err_short,
+                }
+                session_stats["exercises"].append(ex_rec)
+                append_history({
+                    "type": "exercise",
+                    "session_id": session_id,
+                    "timestamp": utc_iso_str(),
+                    **ex_rec,
+                })
+                record_failure(ev, model, max_course_failures)
+
+            elif etype == "error":
+                session_stats["end_reason"] = f"error: {ev.get('error', '')}"
+                print(f"[host] ERROR en worker: {ev.get('error', '')}", flush=True)
+                log_activity("ERROR", ev.get("error", "Error desconocido en worker"))
 
             elif etype == "no_more":
+                session_stats["end_reason"] = "no_more"
                 print("[host] CodeLearn indicó límite diario (no-more). Fin de ejecución.", flush=True)
+                log_activity("LÍMITE", "CodeLearn indicó límite diario (no-more).")
                 break
 
             elif etype == "done":
+                session_stats["end_reason"] = "done"
                 print(f"[host] Finalizado. Ejercicios resueltos hoy: {ev.get('solved_count', 0)}", flush=True)
                 break
     finally:
         if proc.stdin:
             proc.stdin.close()
         proc.wait(timeout=15)
+        log_activity(
+            "FIN",
+            f"Sesión {session_id} finalizada ({session_stats['end_reason']}). "
+            f"Completados: {session_stats['solved']} | Fallidos: {session_stats['failed']}",
+        )
+        append_history({
+            "type": "session_end",
+            "session_id": session_id,
+            "timestamp": utc_iso_str(),
+            "connected_at": session_stats["connected_at"],
+            "solved_count": session_stats["solved"],
+            "failed_count": session_stats["failed"],
+            "end_reason": session_stats["end_reason"],
+        })
+    return session_stats
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--skip-daily-games", action="store_true", help="No ejecutar austins_powers/typing_race")
+    parser.add_argument("--max-exercises", type=int, default=10)
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--course-limits", default=None, help="JSON dict {course_id: max_exercises}")
+    parser.add_argument("--unblock-course", help="Desbloquea un course_id de la blacklist (o 'all') y sale")
+    args = parser.parse_args()
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs(LOGS_DIR, exist_ok=True)
+    if not os.path.exists(FAILED_JSON):
+        save_json_file(FAILED_JSON, {})
+    if not os.path.exists(BLACKLIST_JSON):
+        save_json_file(BLACKLIST_JSON, {})
+
+    if args.unblock_course:
+        unblock_course(args.unblock_course)
+        return
+
+    if not args.skip_daily_games:
+        print("[host] Ejecutando tareas diarias base (main.py)...", flush=True)
+        subprocess.run(
+            ["docker", "compose", "run", "--rm", "bot"],
+            cwd=BASE_DIR,
+            check=False,
+        )
+
+    parsed_limits = None
+    if args.course_limits:
+        parsed_limits = {int(k): int(v) for k, v in json.loads(args.course_limits).items()}
+
+    run_solver(
+        max_exercises=args.max_exercises,
+        model=args.model,
+        course_limits=parsed_limits,
+    )
 
 
 if __name__ == "__main__":

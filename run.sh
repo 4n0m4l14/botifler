@@ -83,8 +83,14 @@ echo "----------------------------------------------------------------"
 echo "[*] Building..."
 $SUDO_CMD docker build -t $IMAGE_NAME .
 
+mkdir -p /home/anomalia/botifler/logs
+ACTIVITY_LOG="/home/anomalia/botifler/logs/activity.log"
+
 echo "[*] Running..."
+echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] [DAILY_GAMES] Iniciando sesión diaria (Austin's Powers + Typing Race)" >> "$ACTIVITY_LOG"
 $SUDO_CMD docker "${DOCKER_ARGS[@]}" $IMAGE_NAME
+GAMES_EXIT=$?
+echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] [DAILY_GAMES] Finalizado (exit=$GAMES_EXIT)" >> "$ACTIVITY_LOG"
 
 echo "[*] Running AI exercise solver..."
 python3 /home/anomalia/botifler/solve_daily.py --skip-daily-games

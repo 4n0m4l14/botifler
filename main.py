@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+import argparse
+import json
 import os
 import platform
 import time
@@ -164,9 +166,11 @@ class CodeLearnBot:
                 
                 # Pequeña espera entre rondas
                 time.sleep(random.uniform(0.5, 1.0))
+            return True
                 
         except Exception as e:
             print(f"Error en Austins: {e}")
+            return False
 
     def run_typing_race(self):
         """Ejecuta el juego Typing Race."""
@@ -233,6 +237,62 @@ class CodeLearnBot:
                 pass
             raise # Re-lanzar para que se vea el error en el log general si es necesario
 
+    def run_custom(self, austins_runs=0, typing_runs=0):
+        """Ejecuta una cantidad personalizada de partidas de Austins Powers y/o Typing Race."""
+        print(f"--- BOTIFLER MODO SELECTIVO (Austins={austins_runs}, Typing={typing_runs}) ---")
+        results = {
+            "austins_requested": austins_runs,
+            "austins_completed": 0,
+            "typing_requested": typing_runs,
+            "typing_completed": 0,
+            "premature": False,
+            "error": None,
+        }
+        try:
+            self.login()
+
+            for i in range(austins_runs):
+                print(f"\n>>> AUSTINS POWERS {i+1}/{austins_runs} <<<")
+                ok = self.run_austins()
+                if not ok:
+                    results["premature"] = True
+                    results["error"] = f"Austins Powers falló en la partida {i+1}/{austins_runs}"
+                    break
+                results["austins_completed"] += 1
+                if i < austins_runs - 1:
+                    pause = random.randint(4, 8)
+                    print(f"Pausa entre partidas de Austins: {pause}s")
+                    time.sleep(pause)
+
+            if not results["premature"] and austins_runs > 0 and typing_runs > 0:
+                delay = 90
+                print(f"Descanso de seguridad ({delay}s) antes de Typing Race...")
+                time.sleep(delay)
+
+            if not results["premature"]:
+                for i in range(typing_runs):
+                    print(f"\n>>> TYPING RACE {i+1}/{typing_runs} <<<")
+                    self.run_typing_race()
+                    results["typing_completed"] += 1
+                    if i < typing_runs - 1:
+                        pause = random.randint(4, 8)
+                        print(f"Pausa entre partidas de Typing Race: {pause}s")
+                        time.sleep(pause)
+
+            if not results["premature"]:
+                print("\n--- PROCESO FINALIZADO CON ÉXITO ---")
+        except Exception as e:
+            results["premature"] = True
+            results["error"] = str(e)
+            print(f"\n!!! ERROR CRÍTICO EN EJECUCIÓN: {e} !!!")
+            traceback.print_exc()
+        finally:
+            print(f"__BOTIFLER_GAMES_REPORT__:{json.dumps(results, ensure_ascii=False)}", flush=True)
+            if self.driver:
+                print("Cerrando navegador...")
+                self.driver.quit()
+                print("Sesión cerrada.")
+
     def run(self):
         """Ejecuta el ciclo principal del bot."""
         print(f"--- BOTIFLER INICIADO ({self.cycles} ciclos) ---")
@@ -268,8 +328,19 @@ class CodeLearnBot:
                 print("Sesión cerrada.")
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="CodeLearnBot")
+    parser.add_argument("--austins-runs", type=int, default=None, help="Número de partidas de Austins Powers")
+    parser.add_argument("--typing-runs", type=int, default=None, help="Número de partidas de Typing Race")
+    args = parser.parse_args()
+
     try:
         bot = CodeLearnBot()
-        bot.run()
+        if args.austins_runs is not None or args.typing_runs is not None:
+            bot.run_custom(
+                austins_runs=args.austins_runs or 0,
+                typing_runs=args.typing_runs or 0,
+            )
+        else:
+            bot.run()
     except Exception as e:
         print(f"Error de inicialización: {e}")

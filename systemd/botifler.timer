@@ -2,7 +2,7 @@
 Description=Run Botifler Daily
 
 [Timer]
-OnCalendar=daily
+OnCalendar=*-*-* 15:00:00 Europe/Madrid
 Persistent=true
 
 [Install]
